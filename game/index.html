@@ -1,0 +1,770 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Astronomer's Last Hour — an escape room</title>
+<style>
+  html,body{margin:0;padding:0;background:#070a18;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 38%,#1a2247 0%,#0a0e24 55%,#05071a 100%);}
+  canvas{display:block;border-radius:10px;box-shadow:0 24px 80px rgba(0,0,0,.75),0 0 0 1px #2c3560;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* =====================================================================
+   THE ASTRONOMER'S LAST HOUR
+   An original one-room escape game. The old astronomer has locked you in
+   his observatory library at midnight. Three locks stand between you and
+   dawn: a coded desk drawer, a keypad safe hidden behind a painting, and
+   a symbol-dial door that only turns with a star crank. Every clue is
+   hidden in plain sight — on the stopped clock, in invisible ink that
+   only ultraviolet light reveals, and in a book of sky-lore.
+   Original art, code, names and sounds. No network, no assets: every
+   pixel is drawn and every sound is synthesised below.
+   ===================================================================== */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=720;
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+
+/* ---------------- state ---------------- */
+const S={
+  mode:'play',            // play | panel | win
+  panel:null,             // drawer | safe | door | journal | help | inspect
+  inspect:null,           // {title,lines[],icon}
+  started:Date.now(), elapsed:0, frozen:false, paused:false,
+  hints:3, hintsUsed:0, score:1000, shards:0,
+  inv:[], selected:null,  // item ids
+  uv:false, candle:false, sound:true,
+  drawerOpen:false, drawerCode:[0,0,0],
+  paintingOpen:false, safeOpen:false, safeEntry:'',
+  crankIn:false, doorDial:[0,0,0], doorOpen:0,
+  journal:[], toast:'', toastUntil:0, objective:0,
+  found:{torch:false,book:false,shardShelf:false,shardRug:false,shardPlant:false},
+  shake:0, flash:0, winAt:0,
+};
+const ITEMS={
+  torch:{name:'UV Torch',   desc:'Reveals invisible ink. Press U or the UV button.'},
+  key:  {name:'Brass Key',  desc:'Small, warm, engraved with a crescent.'},
+  crank:{name:'Star Crank', desc:'A crystal-handled crank for a socketed dial.'},
+  note: {name:'Torn Note',  desc:'“What the moon writes, only violet light reads.”'},
+};
+const OBJECTIVES=[
+  'Objective: find a way out before dawn — search the room.',
+  'Objective: the desk drawer is coded. What time did the room stop?',
+  'Objective: a brass key… what in this room has a brass keyhole?',
+  'Objective: a safe! Its code is written somewhere — in invisible ink.',
+  'Objective: the star crank fits the door dial. Set the sky in order.',
+  'You escaped the observatory!',
+];
+const HINTS=[
+  'The telescope case is not empty. Click the telescope.',
+  'The grandfather clock stopped at a telling time. Try its hour and minutes on the drawer.',
+  'The painting is latched with brass. Use the brass key on it.',
+  'Turn on the UV torch (U) and look at the window glass.',
+  'The red book of sky-lore names the order: moon, star, comet.',
+];
+function toast(msg,ms){S.toast=msg;S.toastUntil=performance.now()+(ms||3400);}
+function journalAdd(txt){if(!S.journal.includes(txt)){S.journal.push(txt);toast('Journal updated — press J to read your notes.');}}
+function give(id){if(!S.inv.includes(id)){S.inv.push(id);S.selected=id;}}
+function has(id){return S.inv.includes(id);}
+
+/* ---------------- sound: tiny WebAudio synth ---------------- */
+let AC=null;
+function ac(){if(!AC){try{AC=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}if(AC&&AC.state==='suspended')AC.resume();return AC;}
+function tone(f,dur,type,vol,when,slide){
+  if(!S.sound)return;const a=ac();if(!a)return;
+  const t=a.currentTime+(when||0),o=a.createOscillator(),g=a.createGain();
+  o.type=type||'sine';o.frequency.setValueAtTime(f,t);
+  if(slide)o.frequency.exponentialRampToValueAtTime(slide,t+dur);
+  g.gain.setValueAtTime(vol||0.12,t);g.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+  o.connect(g).connect(a.destination);o.start(t);o.stop(t+dur+0.02);
+}
+const sfx={
+  click:()=>tone(660,0.06,'triangle',0.07),
+  tick:()=>tone(1180,0.04,'square',0.035),
+  pick:()=>{tone(523,0.12,'triangle',0.1);tone(784,0.16,'triangle',0.1,0.08);},
+  unlock:()=>{tone(392,0.14,'triangle',0.12);tone(587,0.14,'triangle',0.12,0.1);tone(880,0.3,'triangle',0.12,0.2);},
+  error:()=>tone(160,0.28,'sawtooth',0.07,0,110),
+  slide:()=>tone(220,0.35,'sine',0.08,0,140),
+  shard:()=>{tone(1318,0.14,'sine',0.1);tone(1760,0.22,'sine',0.09,0.09);},
+  win:()=>{[523,659,784,1046,1318].forEach((f,i)=>tone(f,0.42,'triangle',0.13,i*0.13));},
+};
+
+/* ---------------- drawing helpers ---------------- */
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function rect(x,y,w,h,c){ctx.fillStyle=c;ctx.fillRect(x,y,w,h);}
+function grad(x,y,w,h,stops,vertical){const g=vertical===false?ctx.createLinearGradient(x,y,x+w,y):ctx.createLinearGradient(x,y,x,y+h);for(const s of stops)g.addColorStop(s[0],s[1]);ctx.fillStyle=g;ctx.fillRect(x,y,w,h);return g;}
+function circ(x,y,r,c){ctx.fillStyle=c;ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();}
+function ell(x,y,rx,ry,c){ctx.fillStyle=c;ctx.beginPath();ctx.ellipse(x,y,rx,ry,0,0,7);ctx.fill();}
+function line(x1,y1,x2,y2,c,w){ctx.strokeStyle=c;ctx.lineWidth=w||2;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();}
+function txt(s,x,y,size,c,align,weight,font){ctx.fillStyle=c;ctx.font=(weight||'')+' '+size+'px '+(font||"Georgia,serif");ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillText(s,x,y);}
+function shadow(x,y,w,h,r){ctx.save();ctx.shadowColor='rgba(0,0,0,.55)';ctx.shadowBlur=18;ctx.shadowOffsetY=6;rr(x,y,w,h,r);ctx.fillStyle='rgba(0,0,0,.25)';ctx.fill();ctx.restore();}
+// deterministic pseudo-random for book spines / stars
+function rng(seed){let s=seed;return()=>{s=(s*16807)%2147483647;return s/2147483647;};}
+
+/* ---------------- the room ---------------- */
+const BOOK_COLORS=['#7a2e2e','#274b63','#2e5d43','#6b4a1f','#4a2e63','#8a5a2b','#31556e','#5d2e3e','#3e5d2e','#71563a'];
+function drawBookshelf(t){
+  const x=36,y=84,w=252,h=478;
+  shadow(x,y,w,h,6);
+  grad(x,y,w,h,[[0,'#4a2f1c'],[0.5,'#3a2415'],[1,'#2b1a0e']]);
+  rect(x,y,w,14,'#5a3a21');rect(x,y+h-16,w,16,'#241509');
+  const r=rng(1234);
+  for(let shelf=0;shelf<4;shelf++){
+    const sy=y+22+shelf*112;
+    rect(x+10,sy+92,w-20,10,'#54371f');rect(x+10,sy+92,w-20,3,'#6d4a2a');
+    let bx=x+16;
+    while(bx<x+w-30){
+      const bw=13+r()*15,bh=62+r()*28,lean=r()<0.08;
+      const isRed=(shelf===1&&bx>x+150&&bx<x+185);
+      ctx.save();ctx.translate(bx,sy+92);if(lean)ctx.rotate(-0.1);
+      grad(0,-bh,bw,bh,[[0,isRed?'#a83232':BOOK_COLORS[(r()*10)|0]],[1,'#1c1210']],false);
+      rect(2,-bh+7,bw-4,3,'rgba(230,195,120,.75)');rect(2,-16,bw-4,3,'rgba(230,195,120,.55)');
+      if(isRed){txt('☾',bw/2,-bh+26,13,'#f3d98b','center');}
+      ctx.restore();
+      bx+=bw+2.5;if(r()<0.1)bx+=16;
+    }
+    if(shelf===0){ // small globe + shard glint on top shelf
+      circ(x+w-42,sy+58,24,'#2e5d7a');ell(x+w-50,sy+50,13,8,'#3e7d5a');ell(x+w-32,sy+68,10,6,'#3e7d5a');
+      line(x+w-42,sy+82,x+w-42,sy+92,'#c9a24d',4);
+    }
+    if(shelf===2){ // candle cluster
+      for(let i=0;i<3;i++){const cx=x+34+i*17;rect(cx,sy+66-i*8,9,26+i*8,'#e8dcc0');
+        const fl=1+Math.sin(t*9+i*2)*0.18;ell(cx+4.5,sy+60-i*8,3.4,6*fl,'#ffca6a');circ(cx+4.5,sy+62-i*8,1.8,'#fff3c4');}
+    }
+  }
+  // ladder leaning
+  ctx.save();ctx.strokeStyle='#6d4a2a';ctx.lineWidth=7;
+  line(x+w+8,y+70,x+w-34,y+h-8,'#6d4a2a',7);line(x+w+42,y+70,x+w,y+h-8,'#6d4a2a',7);
+  for(let i=0;i<6;i++){const ly=y+120+i*72;line(x+w+2-i*6,ly,x+w+36-i*6,ly,'#7d5836',5);}
+  ctx.restore();
+  if(!S.found.shardShelf)drawShard(x+52,y+40,t);
+  txt('SKY-LORE',x+w/2,y+h-8,11,'#c9a24d','center','bold');
+}
+function drawShard(x,y,t){
+  const p=1+Math.sin(t*3+x)*0.15;
+  ctx.save();ctx.shadowColor=S.uv?'#b48cff':'#ffe9a3';ctx.shadowBlur=S.uv?26:12;
+  ctx.translate(x,y);ctx.scale(p,p);ctx.rotate(Math.sin(t*2)*0.2);
+  ctx.fillStyle=S.uv?'#cdb2ff':'#f7dc8f';ctx.beginPath();
+  ctx.moveTo(0,-13);ctx.lineTo(4,-3);ctx.lineTo(13,0);ctx.lineTo(4,3);ctx.lineTo(0,13);ctx.lineTo(-4,3);ctx.lineTo(-13,0);ctx.lineTo(-4,-3);ctx.closePath();ctx.fill();
+  ctx.restore();
+}
+function drawClock(t){
+  const x=322,y=118,w=78,h=444;
+  shadow(x,y,w,h,8);
+  grad(x,y,w,h,[[0,'#503219'],[1,'#2e1c0d']],false);
+  rr(x-6,y-14,w+12,34,8);ctx.fillStyle='#5f3d20';ctx.fill();
+  circ(x+w/2,y-2,7,'#c9a24d');
+  // face — stopped at 8:15, the drawer clue hidden in plain sight
+  circ(x+w/2,y+58,33,'#e9dcbc');ctx.strokeStyle='#c9a24d';ctx.lineWidth=4;ctx.beginPath();ctx.arc(x+w/2,y+58,33,0,7);ctx.stroke();
+  for(let i=0;i<12;i++){const a=i/12*Math.PI*2;line(x+w/2+Math.sin(a)*27,y+58-Math.cos(a)*27,x+w/2+Math.sin(a)*31,y+58-Math.cos(a)*31,'#5a4632',2);}
+  const ha=((8+15/60)/12)*Math.PI*2, ma=(15/60)*Math.PI*2;
+  line(x+w/2,y+58,x+w/2+Math.sin(ha)*17,y+58-Math.cos(ha)*17,'#33241a',5);
+  line(x+w/2,y+58,x+w/2+Math.sin(ma)*26,y+58-Math.cos(ma)*26,'#33241a',3.5);
+  circ(x+w/2,y+58,4,'#8a6420');
+  txt('VIII',x+w/2,y+112,11,'#c9a24d','center','bold');
+  // glass pendulum case
+  rr(x+12,y+128,w-24,210,6);ctx.fillStyle='rgba(160,190,220,.13)';ctx.fill();ctx.strokeStyle='#6d4a2a';ctx.lineWidth=3;ctx.stroke();
+  const sw=Math.sin(t*1.6)*0.16;
+  ctx.save();ctx.translate(x+w/2,y+140);ctx.rotate(sw);
+  line(0,0,0,150,'#c9a24d',3);circ(0,162,17,'#d9b45c');circ(-5,156,6,'#f3d98b');ctx.restore();
+  rect(x+8,y+h-64,w-16,44,'#3a2413');rr(x+16,y+h-56,w-32,28,4);ctx.strokeStyle='#c9a24d';ctx.lineWidth=1.5;ctx.stroke();
+  txt('· 1897 ·',x+w/2,y+h-42,11,'#c9a24d','center');
+}
+function drawWindow(t){
+  const x=446,y=88,w=196,h=302;
+  // moonlight shaft
+  ctx.save();ctx.globalAlpha=S.uv?0.05:0.13;ctx.fillStyle='#bcd3ff';
+  ctx.beginPath();ctx.moveTo(x+18,y+h);ctx.lineTo(x+w-18,y+h);ctx.lineTo(x+w+150,642);ctx.lineTo(x-60,642);ctx.closePath();ctx.fill();ctx.restore();
+  ctx.save();
+  ctx.beginPath();ctx.moveTo(x,y+h);ctx.lineTo(x,y+86);ctx.quadraticCurveTo(x+w/2,y-46,x+w,y+86);ctx.lineTo(x+w,y+h);ctx.closePath();ctx.clip();
+  grad(x,y-40,w,h+40,[[0,'#0a1233'],[0.6,'#16245c'],[1,'#24356e']]);
+  const r=rng(77);
+  for(let i=0;i<90;i++){const sx=x+r()*w,sy=y-20+r()*h;circ(sx,sy,r()*1.5+0.4,'rgba(255,255,255,'+(0.35+r()*0.6)+')');}
+  // full moon
+  ctx.save();ctx.shadowColor='#f5ecc8';ctx.shadowBlur=44;circ(x+w-56,y+74,34,'#f3ead0');ctx.restore();
+  circ(x+w-68,y+62,7,'#ddd2b2');circ(x+w-44,y+86,5,'#ddd2b2');circ(x+w-52,y+70,4,'#e4d9bc');
+  // rooftops silhouette
+  ctx.fillStyle='#0a0f2a';ctx.beginPath();ctx.moveTo(x,y+h);
+  ctx.lineTo(x,y+h-44);ctx.lineTo(x+44,y+h-70);ctx.lineTo(x+88,y+h-40);ctx.lineTo(x+128,y+h-78);ctx.lineTo(x+w,y+h-46);ctx.lineTo(x+w,y+h);ctx.closePath();ctx.fill();
+  for(let i=0;i<8;i++)rect(x+16+i*23,y+h-34-(i%3)*9,5,7,'#ffca6a');
+  ctx.restore();
+  // frame + mullions
+  ctx.strokeStyle='#4a2f1c';ctx.lineWidth=10;ctx.beginPath();
+  ctx.moveTo(x,y+h);ctx.lineTo(x,y+86);ctx.quadraticCurveTo(x+w/2,y-46,x+w,y+86);ctx.lineTo(x+w,y+h);ctx.stroke();
+  line(x+w/2,y+6,x+w/2,y+h,'#4a2f1c',6);line(x,y+150,x+w,y+150,'#4a2f1c',6);line(x,y+232,x+w,y+232,'#4a2f1c',6);
+  rect(x-10,y+h,w+20,12,'#5a3a21');
+  // curtains
+  for(const side of [0,1]){const cx=side?x+w-6:x+6;
+    grad(Math.min(cx,cx+(side?-34:34)),y,34,h,[[0,'#5d2135'],[1,'#3c1424']],false);
+    for(let i=0;i<4;i++)line(cx+(side?-1:1)*(6+i*8),y+30,cx+(side?-1:1)*(4+i*8),y+h-16,'rgba(0,0,0,.35)',3);
+    rect(Math.min(cx,cx+(side?-36:36)),y+196,36,9,'#c9a24d');}
+  // invisible ink — only UV reveals the safe code, written on the glass
+  if(S.uv){
+    ctx.save();ctx.shadowColor='#b48cff';ctx.shadowBlur=18;
+    txt('4 · 0 · 7 · 2',x+w/2,y+196,40,'#d9c2ff','center','bold');
+    txt('the moon writes here',x+w/2,y+268,16,'#b48cff','center','italic');
+    ctx.restore();
+  }
+}
+function drawPaintingAndSafe(t){
+  const sx=700,sy=118,sw=168,sh=190;
+  // safe recess (revealed when painting slides)
+  if(S.paintingOpen){
+    rect(sx-8,sy-8,sw+16,sh+16,'#191008');
+    shadow(sx,sy,sw,sh,10);
+    grad(sx,sy,sw,sh,[[0,'#3d4654'],[0.5,'#2b323d'],[1,'#1d232c']],false);
+    rr(sx+12,sy+12,sw-24,sh-24,8);ctx.strokeStyle='#57647a';ctx.lineWidth=3;ctx.stroke();
+    circ(sx+sw/2,sy+64,34,S.safeOpen?'#20262f':'#454f5e');
+    ctx.strokeStyle='#c9a24d';ctx.lineWidth=3;ctx.beginPath();ctx.arc(sx+sw/2,sy+64,34,0,7);ctx.stroke();
+    for(let i=0;i<6;i++){const a=i/6*Math.PI*2+t*(S.safeOpen?0:0.15);
+      line(sx+sw/2,sy+64,sx+sw/2+Math.cos(a)*30,sy+64+Math.sin(a)*30,'#8d99ad',5);}
+    circ(sx+sw/2,sy+64,9,'#c9a24d');
+    if(S.safeOpen){rr(sx+34,sy+118,sw-68,52,6);ctx.fillStyle='#0d0f14';ctx.fill();
+      txt(has('crank')?'empty':'✦',sx+sw/2,sy+144,20,'#ffe9a3','center');}
+    else{ // keypad hint plate
+      rr(sx+44,sy+118,sw-88,40,6);ctx.fillStyle='#141a22';ctx.fill();ctx.strokeStyle='#57647a';ctx.stroke();
+      txt('1 2 3',sx+sw/2,sy+131,13,'#9fb4cc','center','bold');
+      txt('4 5 6',sx+sw/2,sy+147,13,'#9fb4cc','center','bold');}
+    txt(S.safeOpen?'SAFE — OPEN':'KEYPAD SAFE',sx+sw/2,sy+sh-16,12,'#c9a24d','center','bold');
+  }
+  // painting (slides up-left when unlatched)
+  const px=S.paintingOpen?648:684, py=S.paintingOpen?86:104, pw=200,ph=222;
+  shadow(px,py,pw,ph,4);
+  grad(px,py,pw,ph,[[0,'#8a6420'],[0.5,'#c9a24d'],[1,'#7a5518']],false);
+  rect(px+12,py+12,pw-24,ph-24,'#101a3d');
+  ctx.save();ctx.beginPath();ctx.rect(px+12,py+12,pw-24,ph-24);ctx.clip();
+  grad(px,py,pw,ph,[[0,'#1b2a63'],[0.65,'#2c3f7d'],[1,'#3d5a6e']]);
+  const r=rng(9);for(let i=0;i<46;i++)circ(px+16+r()*(pw-32),py+16+r()*120,r()*1.4+0.4,'rgba(255,255,255,.85)');
+  circ(px+pw-56,py+52,22,'#f3ead0');circ(px+pw-66,py+46,5,'#ddd2b2');
+  ctx.fillStyle='#16283c';ctx.beginPath();ctx.moveTo(px+12,py+ph-12);
+  ctx.quadraticCurveTo(px+70,py+118,px+120,py+150);ctx.quadraticCurveTo(px+160,py+128,px+pw-12,py+158);
+  ctx.lineTo(px+pw-12,py+ph-12);ctx.closePath();ctx.fill();
+  // tiny observatory dome in the painting
+  rect(px+42,py+140,34,26,'#0d1626');ctx.beginPath();ctx.arc(px+59,py+140,18,Math.PI,0);ctx.fillStyle='#22334d';ctx.fill();
+  rect(px+56,py+148,6,9,'#ffca6a');
+  ctx.restore();
+  txt('“First Light over the Observatory”',px+pw/2,py+ph-2,0,'#000','center'); // (caption in inspect)
+  if(!S.paintingOpen){ // brass latch, in plain sight
+    circ(px+pw-20,py+ph/2,11,'#c9a24d');circ(px+pw-20,py+ph/2,5,'#5a4210');
+    rect(px+pw-22,py+ph/2+3,4,8,'#5a4210');
+  }
+  if(S.uv&&!S.paintingOpen){ctx.save();ctx.shadowColor='#b48cff';ctx.shadowBlur=14;
+    txt('behind me →',px+pw/2,py+ph-34,17,'#d9c2ff','center','bold italic');ctx.restore();}
+}
+function drawDesk(t){
+  const x=452,y=438,w=408,h=124;
+  shadow(x,y+26,w,h,8);
+  // top
+  grad(x-14,y-16,w+28,30,[[0,'#6d4a2a'],[1,'#4a2f1c']]);
+  rect(x-14,y+12,w+28,5,'#2e1c0d');
+  grad(x,y+16,w,h-16,[[0,'#54371f'],[1,'#38220f']]);
+  // side cupboards + centre drawer (Lock 1)
+  for(const cx of [x+16,x+w-116]){rr(cx,y+30,100,78,5);ctx.strokeStyle='#2e1c0d';ctx.lineWidth=3;ctx.stroke();
+    circ(cx+50,y+69,6,'#c9a24d');}
+  const dx=x+140,dw=128;
+  rr(dx,y+30,dw,78,5);ctx.fillStyle=S.drawerOpen?'#241509':'#4a2f1c';ctx.fill();ctx.strokeStyle='#c9a24d';ctx.lineWidth=2;ctx.stroke();
+  if(S.drawerOpen){
+    rr(dx+8,y+38,dw-16,34,4);ctx.fillStyle='#120a04';ctx.fill();
+    txt(has('key')?'drawer — empty':'✦ brass glints ✦',dx+dw/2,y+55,14,'#ffe9a3','center','bold');
+  }else{
+    for(let i=0;i<3;i++){rr(dx+16+i*36,y+44,28,34,4);ctx.fillStyle='#1c2430';ctx.fill();ctx.strokeStyle='#8d99ad';ctx.stroke();
+      txt(String(S.drawerCode[i]),dx+30+i*36,y+62,20,'#ffe9a3','center','bold');}
+    txt('CODED DRAWER',dx+dw/2,y+94,11,'#c9a24d','center','bold');
+  }
+  // on the desk: lamp, papers, books, inkwell, astrolabe
+  const lx=x+52;
+  ctx.save();const glow=S.candle?0.5:0.32;const g=ctx.createRadialGradient(lx,y-64,4,lx,y-64,150);
+  g.addColorStop(0,'rgba(255,202,106,'+glow+')');g.addColorStop(1,'rgba(255,202,106,0)');
+  ctx.fillStyle=g;ctx.fillRect(lx-150,y-214,300,300);ctx.restore();
+  line(lx,y-14,lx,y-52,'#8a6420',5);ell(lx,y-12,20,6,'#8a6420');
+  ctx.fillStyle='#2e5d43';ctx.beginPath();ctx.moveTo(lx-30,y-50);ctx.lineTo(lx+30,y-50);ctx.lineTo(lx+17,y-78);ctx.lineTo(lx-17,y-78);ctx.closePath();ctx.fill();
+  circ(lx,y-48,7,'#ffca6a');
+  ctx.save();ctx.translate(x+196,y-24);ctx.rotate(-0.06);rect(-46,-8,92,26,'#e9dcbc');
+  for(let i=0;i<3;i++)line(-38,-1+i*7,34,-1+i*7,'#9a8a6a',2);ctx.restore();
+  ctx.save();ctx.translate(x+252,y-22);ctx.rotate(0.1);rect(-30,-6,64,22,'#dccdaa');
+  txt('☾ ★ ☄',2,6,13,'#5a4632','center');ctx.restore();
+  for(let i=0;i<3;i++){rect(x+318,y-26-i*13,64-i*7,12,BOOK_COLORS[i*3]);rect(x+322,y-26-i*13,4,12,'#e6c378');}
+  circ(x+300,y-24,13,'#1c2430');circ(x+300,y-27,8,'#0d1220');
+  // astrolabe rings
+  ctx.save();ctx.translate(x+356,y-44);ctx.strokeStyle='#c9a24d';ctx.lineWidth=3;
+  ctx.beginPath();ctx.arc(0,0,22,0,7);ctx.stroke();
+  ctx.rotate(0.6);ctx.beginPath();ctx.ellipse(0,0,22,9,0,0,7);ctx.stroke();ctx.restore();
+  line(x+356,y-22,x+356,y-14,'#8a6420',4);
+}
+function drawTelescope(t){
+  const x=930,y=470;
+  ctx.save();ctx.translate(x,y);ctx.rotate(-0.62);
+  grad(-16,-150,32,170,[[0,'#c9a24d'],[0.5,'#8a6420'],[1,'#6d4f16']],false);
+  rect(-19,-158,38,16,'#54371f');circ(0,-160,13,'#9fd4ff');circ(-4,-164,5,'#e6f4ff');
+  rect(-13,-96,26,10,'#54371f');rect(-11,-40,22,9,'#54371f');
+  ctx.restore();
+  line(x,y,x-52,562,'#4a2f1c',8);line(x,y,x+8,562,'#4a2f1c',8);line(x,y,x+58,562,'#4a2f1c',8);
+  circ(x,y,11,'#8a6420');
+  // case at its feet — the UV torch hides here
+  rr(x-58,532,104,32,6);ctx.fillStyle='#3c1424';ctx.fill();ctx.strokeStyle='#c9a24d';ctx.lineWidth=2;ctx.stroke();
+  rect(x-58,545,104,4,'#c9a24d');
+  if(!S.found.torch)txt('✦',x-6,548,15,'#ffe9a3','center');
+}
+function drawDoor(t){
+  const x=1064,y=92,w=172,h=470;
+  shadow(x,y,w,h,10);
+  grad(x-12,y-14,w+24,h+14,[[0,'#5f3d20'],[1,'#38220f']]);
+  const open=S.doorOpen; // 0..1
+  // dawn light behind
+  if(open>0){grad(x,y,w,h,[[0,'#fff3c4'],[1,'#ffb35c']]);}
+  ctx.save();
+  ctx.translate(x,y);ctx.transform(1-open*0.82,0,open*0.1,1,0,0);
+  grad(0,0,w,h,[[0,'#4a2f1c'],[0.5,'#5d3d22'],[1,'#3a2413']],false);
+  for(const py of [26,196]){rr(20,py,w-40,140,8);ctx.strokeStyle='#2e1c0d';ctx.lineWidth=4;ctx.stroke();
+    rr(30,py+10,w-60,120,6);ctx.strokeStyle='rgba(201,162,77,.4)';ctx.lineWidth=2;ctx.stroke();}
+  // crescent carving
+  txt('☾',w/2,96,54,'rgba(243,217,139,.85)','center');
+  txt('★',w/2+34,74,20,'rgba(243,217,139,.7)','center');
+  // symbol dial (Lock 3)
+  circ(w/2,268,44,'#232b38');ctx.strokeStyle='#c9a24d';ctx.lineWidth=4;ctx.beginPath();ctx.arc(w/2,268,44,0,7);ctx.stroke();
+  const syms=['☾','★','☄'];
+  syms.forEach((s,i)=>{const a=-Math.PI/2+i*2.1;txt(s,w/2+Math.cos(a)*27,268+Math.sin(a)*27,21,'#ffe9a3','center');});
+  circ(w/2,268,13,S.crankIn?'#c9a24d':'#0d0f14');
+  if(S.crankIn){line(w/2,268,w/2+30,240,'#c9a24d',7);circ(w/2+34,236,9,'#b48cff');}
+  else txt('◇',w/2,268,16,'#57647a','center');
+  // handle + keyhole plate
+  circ(w-30,330,10,'#c9a24d');rr(w-42,352,24,40,8);ctx.fillStyle='#8a6420';ctx.fill();
+  circ(w-30,366,6,'#1c1206');rect(w-33,368,6,12,'#1c1206');
+  ctx.restore();
+  txt(open>0.5?'DAWN!':'THE DOOR — 3 LOCKS',x+w/2,y+h+16,12,'#c9a24d','center','bold');
+}
+function drawRoom(t){
+  // wall
+  grad(0,54,W,508,[[0,S.uv?'#1c1440':'#2c2a4a'],[0.55,S.uv?'#241a52':'#37335c'],[1,'#241f42']]);
+  // damask dots
+  ctx.fillStyle='rgba(230,210,160,.07)';
+  for(let x=24;x<W;x+=52)for(let y=86;y<430;y+=52){ctx.save();ctx.translate(x+((y/52)%2)*26,y);ctx.rotate(Math.PI/4);ctx.fillRect(-4,-4,8,8);ctx.restore();}
+  // picture rail + wainscoting
+  rect(0,428,W,8,'#4a2f1c');rect(0,436,W,126,'#2e2440');
+  for(let x=18;x<W;x+=118){rr(x,448,96,100,4);ctx.strokeStyle='rgba(201,162,77,.28)';ctx.lineWidth=2;ctx.stroke();}
+  // floor
+  grad(0,562,W,80,[[0,'#4a3018'],[1,'#2b1a0c']]);
+  for(let i=0;i<14;i++){const fx=i*96;line(fx,562,fx-40,642,'rgba(0,0,0,.4)',3);}
+  line(0,586,W,586,'rgba(0,0,0,.25)',2);line(0,614,W,614,'rgba(0,0,0,.25)',2);
+  // rug
+  ell(640,606,330,40,'#5d2135');ell(640,606,300,33,'#71283f');ell(640,606,238,24,'#5d2135');
+  ctx.strokeStyle='rgba(243,217,139,.6)';ctx.lineWidth=2;ctx.beginPath();ctx.ellipse(640,606,268,28,0,0,7);ctx.stroke();
+  for(let i=-4;i<=4;i++)txt('✦',640+i*58,606,13,'rgba(243,217,139,.75)','center');
+  if(!S.found.shardRug)drawShard(806,598,t);
+  drawWindow(t);
+  drawBookshelf(t);
+  drawClock(t);
+  drawPaintingAndSafe(t);
+  drawDesk(t);
+  drawTelescope(t);
+  // plant by the door
+  ell(1012,548,26,10,'#7a3b2e');ctx.beginPath();ctx.moveTo(990,548);ctx.lineTo(1034,548);ctx.lineTo(1026,506);ctx.lineTo(998,506);ctx.closePath();ctx.fillStyle='#8a4636';ctx.fill();
+  for(let i=0;i<7;i++){const a=-Math.PI/2+(i-3)*0.36;
+    ctx.strokeStyle='#2e5d43';ctx.lineWidth=5;ctx.beginPath();ctx.moveTo(1012,508);
+    ctx.quadraticCurveTo(1012+Math.cos(a)*34,508+Math.sin(a)*40,1012+Math.cos(a)*52,508+Math.sin(a)*66+14);ctx.stroke();
+    ell(1012+Math.cos(a)*52,508+Math.sin(a)*66+14,11,6,'#3e7d5a');}
+  if(!S.found.shardPlant)drawShard(972,470,t);
+  drawDoor(t);
+  // chandelier
+  line(640,54,640,96,'#8a6420',3);
+  ctx.strokeStyle='#8a6420';ctx.lineWidth=4;ctx.beginPath();ctx.arc(640,116,52,0.25,Math.PI-0.25);ctx.stroke();
+  for(const cx of [592,616,640,664,688]){const cy=cx===640?104:112;rect(cx-3,cy-16,6,16,'#e8dcc0');
+    const fl=1+Math.sin(t*8+cx)*0.2;ell(cx,cy-22,3.2,6*fl,'#ffca6a');}
+  // dust motes
+  const r=rng(4);ctx.fillStyle='rgba(255,240,200,.35)';
+  for(let i=0;i<26;i++){const dx=(r()*W+t*7*(0.4+r()))%W,dy=90+r()*440+Math.sin(t+r()*9)*6;circ(dx,dy,1.4,'rgba(255,240,200,.30)');}
+  // lighting mood
+  if(S.candle){const g=ctx.createRadialGradient(504,380,60,640,360,760);
+    g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(5,2,10,.62)');ctx.fillStyle=g;ctx.fillRect(0,54,W,588);}
+  if(S.uv){ctx.fillStyle='rgba(88,40,180,.16)';ctx.fillRect(0,54,W,588);
+    const g=ctx.createRadialGradient(640,330,80,640,330,720);
+    g.addColorStop(0,'rgba(160,110,255,.10)');g.addColorStop(1,'rgba(20,0,60,.42)');ctx.fillStyle=g;ctx.fillRect(0,54,W,588);}
+  // vignette
+  const v=ctx.createRadialGradient(640,350,420,640,350,860);
+  v.addColorStop(0,'rgba(0,0,0,0)');v.addColorStop(1,'rgba(0,0,0,.42)');ctx.fillStyle=v;ctx.fillRect(0,54,W,588);
+}
+
+/* ---------------- HUD / inventory ---------------- */
+let buttons=[],hotspots=[],mouse={x:-99,y:-99};
+function btn(x,y,w,h,label,fn,opts){
+  opts=opts||{};buttons.push({x,y,w,h,fn,label});
+  const hov=mouse.x>=x&&mouse.x<=x+w&&mouse.y>=y&&mouse.y<=y+h;
+  rr(x,y,w,h,8);ctx.fillStyle=opts.active?'#6d4fa1':(hov?'#3d4670':'#262e4e');ctx.fill();
+  ctx.strokeStyle=opts.active?'#cdb2ff':'#57649a';ctx.lineWidth=1.6;ctx.stroke();
+  txt(label,x+w/2,y+h/2+1,opts.size||15,opts.color||'#e9e2c8','center','bold');
+}
+function fmtTime(s){s=Math.max(0,Math.floor(s));return String((s/60)|0).padStart(2,'0')+':'+String(s%60).padStart(2,'0');}
+function lockState(){return [S.drawerOpen,S.safeOpen,S.doorOpen>0.5];}
+function drawHUD(){
+  grad(0,0,W,54,[[0,'#141a33'],[1,'#0d1126']]);
+  line(0,54,W,54,'#c9a24d',2);
+  txt('☾',30,28,26,'#f3d98b','center');
+  txt("THE ASTRONOMER'S LAST HOUR",52,20,19,'#f3d98b','left','bold');
+  txt('one room · three locks · escape before dawn',52,41,12.5,'#9fb4cc','left','italic');
+  // locks
+  lockState().forEach((open,i)=>{
+    const x=472+i*52;rr(x,10,44,34,8);ctx.fillStyle=open?'#1e4632':'#2a2140';ctx.fill();
+    ctx.strokeStyle=open?'#5ad68a':'#8a6db8';ctx.lineWidth=1.6;ctx.stroke();
+    txt(open?'🔓':'🔒',x+22,28,17,'#fff','center');
+  });
+  txt('⏱ '+fmtTime(S.elapsed),652,28,19,'#e9e2c8','left','bold');
+  txt('★ '+Math.max(0,S.score),756,28,19,'#ffe9a3','left','bold');
+  txt('✦ '+S.shards+'/3',846,28,17,'#cdb2ff','left','bold');
+  btn(916,10,86,34,'💡 Hint ×'+S.hints,useHint);
+  btn(1010,10,62,34,'☰ J',()=>openPanel('journal'));
+  btn(1080,10,62,34,S.uv?'UV ON':'UV',toggleUV,{active:S.uv});
+  btn(1150,10,52,34,'?',()=>openPanel('help'));
+  btn(1210,10,52,34,S.paused?'▶':'❚❚',togglePause);
+}
+function drawItemIcon(id,x,y,s){
+  ctx.save();ctx.translate(x,y);ctx.scale(s,s);
+  if(id==='torch'){rr(-7,-16,14,30,4);ctx.fillStyle='#3d4654';ctx.fill();ctx.strokeStyle='#b48cff';ctx.stroke();
+    circ(0,-19,7,'#cdb2ff');ctx.save();ctx.shadowColor='#b48cff';ctx.shadowBlur=12;circ(0,-19,4,'#efe4ff');ctx.restore();}
+  else if(id==='key'){ctx.strokeStyle='#e6c378';ctx.lineWidth=5;ctx.beginPath();ctx.arc(-9,0,9,0,7);ctx.stroke();
+    line(0,0,20,0,'#e6c378',5);line(14,0,14,9,'#e6c378',5);line(20,0,20,12,'#e6c378',5);}
+  else if(id==='crank'){line(-14,12,4,-6,'#c9a24d',6);line(4,-6,16,-6,'#c9a24d',6);
+    ctx.save();ctx.shadowColor='#b48cff';ctx.shadowBlur=12;circ(19,-6,8,'#b48cff');ctx.restore();circ(-15,13,6,'#8a6420');}
+  else if(id==='note'){ctx.rotate(-0.12);rect(-14,-17,28,34,'#e9dcbc');line(-9,-8,9,-8,'#9a8a6a',2);line(-9,0,9,0,'#9a8a6a',2);txt('☾',0,11,12,'#5a4632','center');}
+  ctx.restore();
+}
+function drawInventory(){
+  grad(0,642,W,78,[[0,'#141a33'],[1,'#0a0e22']]);
+  line(0,642,W,642,'#c9a24d',2);
+  txt('INVENTORY',22,664,13,'#c9a24d','left','bold');
+  txt(S.selected?ITEMS[S.selected].name+' — '+ITEMS[S.selected].desc:'click an object in the room · click an item to hold it',22,692,13.5,'#9fb4cc','left','italic');
+  for(let i=0;i<6;i++){
+    const x=430+i*92,y=652;
+    rr(x,y,80,58,10);ctx.fillStyle='#1a2142';ctx.fill();
+    const id=S.inv[i];
+    ctx.strokeStyle=id&&S.selected===id?'#ffe9a3':'#3d4670';ctx.lineWidth=id&&S.selected===id?3:1.6;ctx.stroke();
+    if(id){drawItemIcon(id,x+40,y+24,0.95);txt(ITEMS[id].name,x+40,y+49,11,'#e9e2c8','center','bold');
+      buttons.push({x,y,w:80,h:58,label:id,fn:()=>{S.selected=S.selected===id?null:id;sfx.click();}});}
+    else txt('·',x+40,y+29,18,'#3d4670','center');
+  }
+  btn(1006,656,118,50,S.candle?'🕯 Candle':'🕯 Dim',()=>{S.candle=!S.candle;sfx.click();toast(S.candle?'Candlelight only. The room feels older.':'The lamps come back up.');},{active:S.candle,size:15});
+  btn(1136,656,118,50,S.sound?'🔊 Sound':'🔇 Muted',()=>{S.sound=!S.sound;if(S.sound)sfx.pick();},{size:15});
+}
+function drawToastAndObjective(){
+  // objective ribbon
+  const obj=OBJECTIVES[S.objective];
+  ctx.save();rr(316,600,648,34,17);ctx.fillStyle='rgba(10,13,30,.82)';ctx.fill();
+  ctx.strokeStyle='rgba(201,162,77,.65)';ctx.stroke();
+  txt(obj,640,618,15.5,'#f3d98b','center','bold');ctx.restore();
+  if(S.toast&&performance.now()<S.toastUntil){
+    ctx.save();ctx.font='bold 16px Georgia,serif';const w=Math.min(1060,ctx.measureText(S.toast).width+44);
+    rr(640-w/2,566,w,36,10);ctx.fillStyle='rgba(24,18,48,.94)';ctx.fill();
+    ctx.strokeStyle='#b48cff';ctx.lineWidth=1.6;ctx.stroke();
+    txt(S.toast,640,585,16,'#efe4ff','center','bold');ctx.restore();
+  }
+}
+
+/* ---------------- panels ---------------- */
+function panelBox(w,h,title,sub){
+  ctx.fillStyle='rgba(4,6,18,.66)';ctx.fillRect(0,54,W,588);
+  const x=640-w/2,y=348-h/2;
+  shadow(x,y,w,h,16);
+  grad(x,y,w,h,[[0,'#232a4d'],[1,'#151b36']]);
+  rr(x,y,w,h,16);ctx.strokeStyle='#c9a24d';ctx.lineWidth=2.4;ctx.stroke();
+  txt(title,640,y+38,27,'#f3d98b','center','bold');
+  if(sub)txt(sub,640,y+68,15,'#9fb4cc','center','italic');
+  btn(x+w-52,y+14,38,38,'✕',closePanel,{size:17});
+  return {x,y};
+}
+function closePanel(){S.panel=null;S.mode='play';sfx.click();}
+function openPanel(p){S.panel=p;S.mode='panel';sfx.click();}
+function inspect(title,lines,icon){S.inspect={title,lines,icon};openPanel('inspect');}
+const SYMS=['☾','★','☄','☀','♛'];
+const SYM_NAMES=['MOON','STAR','COMET','SUN','CROWN'];
+function drawPanels(t){
+  if(S.paused&&S.mode!=='win'){
+    const {x,y}=panelBox(430,300,'❚❚ PAUSED','the clock holds its breath…');
+    btn(640-110,y+120,220,52,'▶  Resume',togglePause,{size:19});
+    btn(640-110,y+188,220,52,'↺  Restart room',restart,{size:19});
+    return;
+  }
+  if(!S.panel)return;
+  if(S.panel==='drawer'){
+    const {y}=panelBox(560,420,'🔢 THE CODED DRAWER','three brass wheels — a time, perhaps?');
+    S.drawerCode.forEach((d,i)=>{
+      const x=640-150+i*110;
+      btn(x,y+104,84,46,'▲',()=>{S.drawerCode[i]=(d+1)%10;sfx.tick();},{size:20});
+      rr(x,y+160,84,92,12);ctx.fillStyle='#0d1220';ctx.fill();ctx.strokeStyle='#c9a24d';ctx.lineWidth=2.4;ctx.stroke();
+      txt(String(d),x+42,y+207,58,'#ffe9a3','center','bold');
+      btn(x,y+262,84,46,'▼',()=>{S.drawerCode[i]=(d+9)%10;sfx.tick();},{size:20});
+    });
+    btn(640-120,y+330,240,54,'TRY THE CODE',tryDrawer,{size:19});
+  }
+  else if(S.panel==='safe'){
+    const {y}=panelBox(520,520,'🔐 KEYPAD SAFE','four digits, written in invisible ink');
+    rr(640-150,y+92,300,58,10);ctx.fillStyle='#0a1410';ctx.fill();ctx.strokeStyle='#5ad68a';ctx.lineWidth=2;ctx.stroke();
+    txt((S.safeEntry+'····').slice(0,4).split('').join('  '),640,y+122,36,'#8affb0','center','bold','monospace');
+    const keys=['1','2','3','4','5','6','7','8','9','C','0','DEL'];
+    keys.forEach((k,i)=>{
+      const x=640-150+(i%3)*104,ky=y+166+((i/3)|0)*66;
+      btn(x,ky,92,56,k,()=>safeKey(k),{size:24});
+    });
+    btn(640-150,y+440,300,56,'OPEN THE SAFE',trySafe,{size:20});
+  }
+  else if(S.panel==='door'){
+    const {y}=panelBox(640,470,'☾ THE SYMBOL DIAL','set the sky in the order the old book names');
+    if(!S.crankIn){
+      circ(640,y+150,44,'#0d0f14');ctx.strokeStyle='#57647a';ctx.lineWidth=3;ctx.beginPath();ctx.arc(640,y+150,44,0,7);ctx.stroke();
+      txt('◇',640,y+150,34,'#57647a','center');
+      txt('The dial has an empty socket — it needs a crank to turn.',640,y+228,17,'#e9e2c8','center');
+      txt(has('crank')?'You are holding the star crank.':'Something in this room must fit it…',640,y+258,15,'#9fb4cc','center','italic');
+      if(has('crank'))btn(640-140,y+292,280,56,'INSERT STAR CRANK',()=>{S.crankIn=true;S.selected=null;sfx.unlock();toast('The star crank seats with a crystalline chime.');},{size:18});
+    }else{
+      S.doorDial.forEach((d,i)=>{
+        const x=640-210+i*150;
+        btn(x,y+100,120,44,'▲',()=>{S.doorDial[i]=(d+1)%5;sfx.tick();},{size:19});
+        rr(x,y+152,120,108,14);ctx.fillStyle='#0d1220';ctx.fill();ctx.strokeStyle='#c9a24d';ctx.lineWidth=2.4;ctx.stroke();
+        txt(SYMS[d],x+60,y+196,52,'#ffe9a3','center');
+        txt(SYM_NAMES[d],x+60,y+240,14,'#9fb4cc','center','bold');
+        btn(x,y+268,120,44,'▼',()=>{S.doorDial[i]=(d+4)%5;sfx.tick();},{size:19});
+      });
+      btn(640-150,y+344,300,58,'⟳  TURN THE CRANK',tryDoor,{size:20});
+      txt('moon wakes · star watches · comet flees',640,y+430,15,'#9fb4cc','center','italic');
+    }
+  }
+  else if(S.panel==='journal'){
+    const {x,y}=panelBox(640,470,'📓 YOUR JOURNAL','every clue you have found, kept automatically');
+    if(!S.journal.length)txt('Nothing yet. Click the room — the journal writes itself.',640,y+150,16,'#9fb4cc','center','italic');
+    S.journal.forEach((j,i)=>{
+      txt('✦',x+52,y+118+i*52,16,'#f3d98b','center');
+      ctx.save();ctx.font='16.5px Georgia,serif';ctx.fillStyle='#e9e2c8';ctx.textAlign='left';ctx.textBaseline='middle';
+      wrapText(j,x+76,y+118+i*52,520,21);ctx.restore();
+    });
+  }
+  else if(S.panel==='help'){
+    const {x,y}=panelBox(680,500,'HOW TO ESCAPE','point, click, deduce — everything you need is in this one room');
+    const lines=[
+      '🖱  Click objects to inspect them. Hovering names what you can touch.',
+      '🎒  Click an inventory item to hold it, then click where it belongs.',
+      '🔒  Three locks: a coded drawer, a keypad safe, a symbol-dial door.',
+      '👁  Every clue is hidden in plain sight — a clock, a book, a window.',
+      '🔦  U toggles the UV torch once found.  J opens your journal.',
+      '💡  H spends a hint (−150). Esc closes panels / pauses.',
+      '✦  Three moon shards hide in the room (+100 each).',
+      '🏆  Faster, hint-free escapes earn more stars and score.',
+    ];
+    lines.forEach((l,i)=>txt(l,x+48,y+118+i*44,17,'#e9e2c8','left'));
+  }
+  else if(S.panel==='inspect'&&S.inspect){
+    const {y}=panelBox(600,380,S.inspect.icon+'  '+S.inspect.title,'');
+    S.inspect.lines.forEach((l,i)=>txt(l,640,y+118+i*34,17.5,'#e9e2c8','center'));
+    btn(640-90,y+292,180,50,'Got it',closePanel,{size:18});
+  }
+}
+function wrapText(s,x,y,maxW,lh){
+  const words=s.split(' ');let line='',yy=y;
+  for(const w of words){if(ctx.measureText(line+w).width>maxW){ctx.fillText(line,x,yy);line='';yy+=lh;}line+=w+' ';}
+  ctx.fillText(line,x,yy);
+}
+function drawWin(t){
+  ctx.fillStyle='rgba(20,12,4,.45)';ctx.fillRect(0,54,W,588);
+  const {y}=panelBox(640,470,'🌅 DAWN — YOU ESCAPED!','the astronomer applauds from somewhere above');
+  const stars=S.hintsUsed===0&&S.elapsed<420?3:(S.hintsUsed<=1?2:1);
+  for(let i=0;i<3;i++){ctx.save();ctx.shadowColor='#ffe9a3';ctx.shadowBlur=i<stars?24:0;
+    txt('★',640-84+i*84,y+150,72,i<stars?'#ffe9a3':'#3d4670','center');ctx.restore();}
+  txt('Time  '+fmtTime(S.elapsed)+'      Score  '+Math.max(0,S.score),640,y+222,24,'#e9e2c8','center','bold');
+  txt('Moon shards  ✦ '+S.shards+'/3      Hints used  '+S.hintsUsed+(S.hintsUsed===0?'   ·   NO-HINT BONUS +300':''),640,y+262,17,'#9fb4cc','center');
+  txt('Three locks opened: drawer 8·1·5 → safe 4·0·7·2 → moon · star · comet',640,y+302,15.5,'#cdb2ff','center','italic');
+  btn(640-130,y+336,260,58,'↺  PLAY AGAIN',restart,{size:20});
+  // confetti stars
+  const r=rng(31);
+  for(let i=0;i<50;i++){const cx=r()*W,cy=70+((r()*520+t*36*(0.5+r()))%520);
+    txt('✦',cx,cy,10+r()*14,'rgba(255,233,163,.8)','center');}
+}
+
+/* ---------------- game logic ---------------- */
+function addScore(n){S.score+=n;}
+function collectShard(key,x,y){
+  if(S.found[key])return;S.found[key]=true;S.shards++;addScore(100);sfx.shard();
+  toast('✦ Moon shard found! +100  ('+S.shards+'/3)');
+}
+function useHint(){
+  if(S.hints<=0){toast('No hints left — trust the room. It is all in plain sight.');sfx.error();return;}
+  S.hints--;S.hintsUsed++;addScore(-150);sfx.pick();
+  toast('💡 '+HINTS[Math.min(S.objective,HINTS.length-1)],5200);
+}
+function toggleUV(){
+  if(!has('torch')){toast('You need a UV torch first — search the room.');sfx.error();return;}
+  S.uv=!S.uv;sfx.click();
+  if(S.uv&&!S.journal.some(j=>j.includes('violet')))journalAdd('Under UV light, invisible ink glows violet. Check glass, walls and the painting.');
+  toast(S.uv?'🔦 UV light on — invisible ink glows violet.':'UV light off.');
+}
+function togglePause(){if(S.mode==='win')return;S.paused=!S.paused;sfx.click();}
+function tryDrawer(){
+  if(S.drawerCode.join('')==='815'){
+    S.drawerOpen=true;S.objective=Math.max(S.objective,2);sfx.unlock();addScore(150);
+    give('key');give('note');S.selected='key';
+    journalAdd('Drawer code 8·1·5 — the stopped clock told the time. Inside: a brass key and a torn note.');
+    closePanel();toast('🔓 Lock 1 open! Brass key + torn note. “What the moon writes, only violet light reads.”',4600);
+  }else{S.shake=8;sfx.error();addScore(-10);toast('The wheels click… wrong time. Look for a stopped clock.');}
+}
+function safeKey(k){
+  if(k==='C')S.safeEntry='';
+  else if(k==='DEL'||k==='⌫')S.safeEntry=S.safeEntry.slice(0,-1);
+  else if(S.safeEntry.length<4)S.safeEntry+=k;
+  sfx.tick();
+}
+function trySafe(){
+  if(S.safeEntry==='4072'){
+    S.safeOpen=true;S.objective=Math.max(S.objective,4);sfx.unlock();addScore(200);
+    give('crank');journalAdd('Safe code 4·0·7·2 — written in invisible ink on the window. Inside: the star crank.');
+    closePanel();toast('🔓 Lock 2 open! The star crank hums in your hand — it fits the door.',4600);
+  }else{S.shake=8;sfx.error();addScore(-10);S.safeEntry='';toast('Red light. The code is written somewhere only violet light reads.');}
+}
+function tryDoor(){
+  if(S.doorDial.join(',')==='0,1,2'){
+    S.mode='win';S.panel=null;S.winAt=performance.now();S.objective=5;
+    addScore(300);if(S.hintsUsed===0)addScore(300);
+    addScore(Math.max(0,600-Math.floor(S.elapsed)));
+    sfx.win();
+  }else{S.shake=10;sfx.error();addScore(-15);toast('The crank grinds and refuses. The sky must be set in its true order.');}
+}
+function restart(){
+  const keepSound=S.sound;
+  Object.assign(S,{mode:'play',panel:null,inspect:null,started:Date.now(),elapsed:0,frozen:false,paused:false,
+    hints:3,hintsUsed:0,score:1000,shards:0,inv:[],selected:null,uv:false,candle:false,sound:keepSound,
+    drawerOpen:false,drawerCode:[0,0,0],paintingOpen:false,safeOpen:false,safeEntry:'',
+    crankIn:false,doorDial:[0,0,0],doorOpen:0,journal:[],toast:'',objective:0,
+    found:{torch:false,book:false,shardShelf:false,shardRug:false,shardPlant:false},shake:0,flash:0});
+  toast('Midnight again. The door clicks shut behind you…',4200);
+}
+
+/* ---------------- hotspots ---------------- */
+function defineHotspots(){
+  hotspots=[
+    {x:36,y:84,w:252,h:478,label:'Bookshelf of sky-lore',fn:()=>{
+      if(!S.found.book){S.found.book=true;sfx.pick();
+        journalAdd('Red book, “Sky-Lore”: “Moon wakes, Star watches, Comet flees — in that order the sky turns.”');
+        inspect('The Red Book of Sky-Lore',['One page is dog-eared, underlined three times:','“Moon wakes, Star watches, Comet flees —','in that order the sky turns.”','(Saved to your journal — press J.)'],'📕');
+      }else inspect('Bookshelf',['Star atlases, tide tables, a cookbook for comet-watchers.','The red book still falls open at the same page:','moon · star · comet.'],'📚');
+    }},
+    {x:40,y:100,w:70,h:60,label:'Something glints on the shelf',fn:()=>collectShard('shardShelf'),only:()=>!S.found.shardShelf},
+    {x:316,y:104,w:92,h:458,label:'Grandfather clock — stopped',fn:()=>{
+      sfx.click();journalAdd('The grandfather clock stopped at 8:15 — hour hand on VIII, minute hand on the III.');
+      inspect('The Stopped Clock',['The pendulum still swings, but the hands are frozen:','hour hand just past VIII, minute hand on III.','Eight fifteen. A time worth remembering…'],'🕰');
+    }},
+    {x:446,y:70,w:196,h:330,label:S.uv?'Window — violet writing!':'Arched window, full moon',fn:()=>{
+      sfx.click();
+      if(S.uv){journalAdd('On the window glass, in invisible ink: 4 · 0 · 7 · 2 — “the moon writes here”.');
+        inspect('Writing on the Glass',['In violet ink, invisible until now:','','4 · 0 · 7 · 2','','“the moon writes here”'],'🔦');}
+      else inspect('The Window',['A full moon over sleeping rooftops.','The glass looks… almost too clean.','As if something were written on it, waiting for the right light.'],'🌕');
+    }},
+    {x:684,y:104,w:200,h:222,label:S.paintingOpen?'Keypad safe':'Painting — brass latch',fn:()=>{
+      if(S.paintingOpen){
+        if(S.safeOpen){inspect('The Safe',['Open and empty. The star crank is yours now.'],'🔐');}
+        else openPanel('safe');
+      }else if(has('key')){
+        S.paintingOpen=true;S.objective=Math.max(S.objective,3);sfx.slide();setTimeout(()=>sfx.unlock(),250);
+        journalAdd('The brass key unlatched the painting — a keypad safe hides behind it.');
+        toast('🖼 The painting slides aside… a keypad safe! (Lock 2)',4200);
+      }else{sfx.error();toast('Latched shut with a brass keyhole. You need a brass key.');}
+    },only:()=>true},
+    {x:452,y:404,w:408,h:158,label:'The astronomer’s desk',fn:()=>{
+      if(!S.drawerOpen){S.objective=Math.max(S.objective,1);openPanel('drawer');}
+      else inspect('The Desk',['Star charts, cold tea, and an open drawer.','The note said: “What the moon writes, only violet light reads.”'],'🗄');
+    }},
+    {x:856,y:300,w:150,h:262,label:'Brass telescope & its case',fn:()=>{
+      if(!S.found.torch){S.found.torch=true;give('torch');sfx.pick();
+        journalAdd('In the telescope case: a UV torch. Press U to reveal invisible ink.');
+        toast('🔦 Found the UV torch! Press U — invisible ink glows violet.',4600);}
+      else inspect('The Telescope',['Through the eyepiece: the moon, huge and indifferent.','Its case held the UV torch.'],'🔭');
+    }},
+    {x:1064,y:92,w:172,h:470,label:'The locked door — symbol dial',fn:()=>openPanel('door')},
+    {x:760,y:572,w:96,h:52,label:'Rug corner — something glints',fn:()=>collectShard('shardRug'),only:()=>!S.found.shardRug},
+    {x:946,y:438,w:70,h:70,label:'Plant leaves — a glint',fn:()=>collectShard('shardPlant'),only:()=>!S.found.shardPlant},
+  ].filter(h=>!h.only||h.only());
+}
+
+/* ---------------- input ---------------- */
+function toGame(e){const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};}
+cv.addEventListener('mousemove',e=>{mouse=toGame(e);});
+cv.addEventListener('click',e=>{
+  const p=toGame(e);mouse=p;ac();
+  for(let i=buttons.length-1;i>=0;i--){const b=buttons[i];
+    if(p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h){b.fn();return;}}
+  if(S.mode==='play'&&!S.paused){
+    for(let i=hotspots.length-1;i>=0;i--){const h=hotspots[i];
+      if(p.x>=h.x&&p.x<=h.x+h.w&&p.y>=h.y&&p.y<=h.y+h.h){h.fn();return;}}
+    sfx.click();
+  }
+});
+addEventListener('keydown',e=>{
+  const k=e.key;
+  if(k==='Escape'){if(S.panel)closePanel();else togglePause();}
+  else if(k==='u'||k==='U')toggleUV();
+  else if(k==='j'||k==='J')openPanel('journal');
+  else if(k==='h'||k==='H')useHint();
+  else if(k==='p'||k==='P')togglePause();
+  else if(S.panel==='safe'&&/^[0-9]$/.test(k))safeKey(k);
+  else if(S.panel==='safe'&&k==='Backspace')safeKey('DEL');
+  else if(S.panel==='safe'&&k==='Enter')trySafe();
+  else if(S.panel==='drawer'&&/^[0-9]$/.test(k)){const i=S.drawerCode.findIndex(d=>true);S.drawerCode=[+k,S.drawerCode[1],S.drawerCode[2]];sfx.tick();}
+  else if(/^[1-6]$/.test(k)){const id=S.inv[+k-1];if(id){S.selected=id;sfx.click();}}
+});
+
+/* ---------------- screenshot poses (?shot=1..4) ---------------- */
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot){
+  S.frozen=true;
+  if(shot==='1'){S.elapsed=74;S.toast='🔒 Locked in at midnight — click the room to search it.';S.toastUntil=performance.now()+999999;}
+  if(shot==='2'){S.elapsed=263;S.score=1150;S.shards=1;S.found.torch=true;S.found.book=true;S.found.shardShelf=true;
+    S.inv=['torch','key','note'];S.selected='key';S.drawerOpen=true;S.drawerCode=[8,1,5];
+    S.paintingOpen=true;S.objective=3;S.safeEntry='40';S.panel='safe';S.mode='panel';
+    S.journal=['The grandfather clock stopped at 8:15.','Drawer code 8·1·5 — inside: a brass key and a torn note.'];}
+  if(shot==='3'){S.elapsed=341;S.score=1250;S.shards=2;S.found.torch=true;S.found.book=true;S.found.shardShelf=true;
+    S.inv=['torch','key','note'];S.selected='torch';S.drawerOpen=true;S.drawerCode=[8,1,5];
+    S.uv=true;S.objective=3;S.toast='🔦 UV light reveals invisible ink: 4 · 0 · 7 · 2 on the window glass!';S.toastUntil=performance.now()+999999;}
+  if(shot==='4'){S.elapsed=402;S.score=2140;S.shards=3;S.inv=['torch','key','note','crank'];
+    S.drawerOpen=true;S.paintingOpen=true;S.safeOpen=true;S.crankIn=true;S.doorDial=[0,1,2];
+    S.doorOpen=1;S.mode='win';S.objective=5;}
+}
+
+/* ---------------- main loop ---------------- */
+let lastT=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-lastT)/1000);lastT=now;
+  const t=now/1000;
+  if(!S.frozen&&!S.paused&&S.mode!=='win')S.elapsed+=dt;
+  if(S.mode==='win'&&S.doorOpen<1)S.doorOpen=Math.min(1,S.doorOpen+dt*0.7);
+  buttons=[];defineHotspots();
+  ctx.save();
+  if(S.shake>0){ctx.translate((Math.random()-0.5)*S.shake,(Math.random()-0.5)*S.shake);S.shake*=0.82;if(S.shake<0.4)S.shake=0;}
+  drawRoom(t);
+  // hover highlight + label
+  if(S.mode==='play'&&!S.paused){
+    for(let i=hotspots.length-1;i>=0;i--){const h=hotspots[i];
+      if(mouse.x>=h.x&&mouse.x<=h.x+h.w&&mouse.y>=h.y&&mouse.y<=h.y+h.h){
+        rr(h.x,h.y,h.w,h.h,10);ctx.strokeStyle='rgba(255,233,163,.85)';ctx.lineWidth=2.4;ctx.setLineDash([7,5]);ctx.stroke();ctx.setLineDash([]);
+        ctx.font='bold 14px Georgia,serif';const w=ctx.measureText(h.label).width+26;
+        const lx=Math.max(8,Math.min(W-w-8,mouse.x-w/2)),ly=Math.max(62,mouse.y-42);
+        rr(lx,ly,w,30,15);ctx.fillStyle='rgba(10,13,30,.92)';ctx.fill();ctx.strokeStyle='#c9a24d';ctx.stroke();
+        txt(h.label,lx+w/2,ly+16,14,'#ffe9a3','center','bold');
+        cv.style.cursor='pointer';break;
+      }
+      cv.style.cursor='default';
+    }
+  }
+  drawToastAndObjective();
+  drawHUD();
+  drawInventory();
+  if(S.mode==='win')drawWin(t);else drawPanels(t);
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+if(!shot)toast('🔒 Locked in at midnight — click the room to search it.',4600);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
